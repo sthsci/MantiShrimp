@@ -37,7 +37,7 @@ if [[ -z $run_dir ]]; then
     run_dir=$(mktemp -d "$runs_root/run_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXX")
     source_dir="$run_dir/source"
     mkdir -p -- "$source_dir/src/mantishrimp"
-    cp -- "$bundle"/{run_sweep.py,timeline.py,test_run_sweep.py,submit_full_sweep.py,submit_full_sweep.sh,run_sweep.sh,section2_grid.json,requirements.txt,README.md,LICENSE,SHA256SUMS} "$source_dir/"
+    cp -- "$bundle"/{run_sweep.py,timeline.py,test_run_sweep.py,submit_full_sweep.py,submit_full_sweep.sh,run_sweep.sh,sweep_config.json,requirements.txt,README.md,LICENSE,SHA256SUMS} "$source_dir/"
     cp -- "$bundle"/src/mantishrimp/*.py "$source_dir/src/mantishrimp/"
     "$python" -m pip freeze > "$run_dir/environment.txt"
     set -- --output-dir "$run_dir/data" "$@"

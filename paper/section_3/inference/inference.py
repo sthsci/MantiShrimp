@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 from typing import Optional, Tuple
 
 import arviz as az
 import numpy as np
 import pymc as pm
 import pytensor.tensor as pt
+
+SAMPLER = json.loads(Path(__file__).with_name("sampler_settings.json").read_text())
 
 
 def _validate_counts(contacts_per_cell, obs_time: float) -> Tuple[np.ndarray, float]:
@@ -38,10 +42,11 @@ def _sample_smc(
     *,
     draws: int,
     chains: int,
-    cores=None,
+    cores=SAMPLER["cores"],
     random_seed: Optional[int] = None,
-    threshold: float = 0.5,
-    correlation_threshold: float = 0.01,
+    threshold: float = SAMPLER["threshold"],
+    correlation_threshold: float = SAMPLER["correlation_threshold"],
+    pointwise_loglik: bool = True,
 ):
     trace = pm.sample_smc(
         draws=int(draws),
@@ -58,7 +63,7 @@ def _sample_smc(
     if to_idata is None:
         raise RuntimeError("PyMC does not expose to_inferencedata/to_inference_data")
 
-    idata = to_idata(trace, log_likelihood=True)
+    idata = to_idata(trace, log_likelihood=pointwise_loglik)
     _store_smc_log_marginal_likelihood(idata, trace, chains=int(chains))
     return idata
 
@@ -81,15 +86,17 @@ def _store_smc_log_marginal_likelihood(idata, trace, *, chains: int) -> None:
 def _parse_log_marginal_likelihood(raw, *, chains: int) -> Optional[np.ndarray]:
     if not isinstance(raw, (list, tuple, np.ndarray)):
         try:
-            return np.full(chains, float(raw), dtype=float)
+            return np.array([float(raw)]) if chains == 1 else None
         except Exception:
             return None
 
     if all(not isinstance(item, (list, tuple, np.ndarray)) for item in raw):
         arr = np.asarray(raw, dtype=float)
         arr = arr[np.isfinite(arr)]
-        if arr.size:
-            return np.full(chains, float(arr[-1]), dtype=float)
+        if arr.size and chains == 1:
+            return arr[-1:]
+        if arr.size == chains:
+            return arr
         return None
 
     vals: list[float] = []
@@ -139,13 +146,14 @@ def inference_homo(
     contacts_per_cell,
     obs_time: float,
     *,
-    draws: int = 3000,
-    chains: int = 4,
-    cores=None,
+    draws: int = SAMPLER["draws"],
+    chains: int = SAMPLER["chains"],
+    cores=SAMPLER["cores"],
     lambda_prior_bounds=(-5.0, 2.0),
     random_seed: Optional[int] = None,
-    threshold: float = 0.5,
-    correlation_threshold: float = 0.01,
+    threshold: float = SAMPLER["threshold"],
+    correlation_threshold: float = SAMPLER["correlation_threshold"],
+    pointwise_loglik: bool = True,
 ):
     N, T = _validate_counts(contacts_per_cell, obs_time)
 
@@ -161,6 +169,7 @@ def inference_homo(
             random_seed=random_seed,
             threshold=threshold,
             correlation_threshold=correlation_threshold,
+            pointwise_loglik=pointwise_loglik,
         )
         _summarize(idata)
 
@@ -171,14 +180,15 @@ def inference_Z2P(
     contacts_per_cell,
     obs_time: float,
     *,
-    draws: int = 3000,
-    chains: int = 4,
-    cores=None,
+    draws: int = SAMPLER["draws"],
+    chains: int = SAMPLER["chains"],
+    cores=SAMPLER["cores"],
     lambda_prior_bounds=(-5.0, 2.0),
     p_prior_bounds=(1.0, 1.0),
     random_seed: Optional[int] = None,
-    threshold: float = 0.5,
-    correlation_threshold: float = 0.01,
+    threshold: float = SAMPLER["threshold"],
+    correlation_threshold: float = SAMPLER["correlation_threshold"],
+    pointwise_loglik: bool = True,
 ):
     N, T = _validate_counts(contacts_per_cell, obs_time)
 
@@ -195,6 +205,7 @@ def inference_Z2P(
             random_seed=random_seed,
             threshold=threshold,
             correlation_threshold=correlation_threshold,
+            pointwise_loglik=pointwise_loglik,
         )
         _summarize(idata)
 
@@ -238,14 +249,15 @@ def inference_Dis2P(
     contacts_per_cell,
     obs_time: float,
     *,
-    draws: int = 3000,
-    chains: int = 4,
-    cores=None,
+    draws: int = SAMPLER["draws"],
+    chains: int = SAMPLER["chains"],
+    cores=SAMPLER["cores"],
     lambda_prior_bounds=(-5.0, 2.0),
     std_prior_factor: float = 1.0,
     random_seed: Optional[int] = None,
-    threshold: float = 0.5,
-    correlation_threshold: float = 0.01,
+    threshold: float = SAMPLER["threshold"],
+    correlation_threshold: float = SAMPLER["correlation_threshold"],
+    pointwise_loglik: bool = True,
 ):
     N, T = _validate_counts(contacts_per_cell, obs_time)
     n_t = pt.as_tensor_variable(N.astype(float))
@@ -270,6 +282,7 @@ def inference_Dis2P(
             random_seed=random_seed,
             threshold=threshold,
             correlation_threshold=correlation_threshold,
+            pointwise_loglik=pointwise_loglik,
         )
         _summarize(idata)
 
@@ -280,15 +293,16 @@ def inference_hetero3(
     contacts_per_cell,
     obs_time: float,
     *,
-    draws: int = 3000,
-    chains: int = 4,
-    cores=None,
+    draws: int = SAMPLER["draws"],
+    chains: int = SAMPLER["chains"],
+    cores=SAMPLER["cores"],
     lambda_prior_bounds=(-5.0, 2.0),
     p_prior_bounds=(1.0, 1.0),
     std_prior_factor: float = 1.0,
     random_seed: Optional[int] = None,
-    threshold: float = 0.5,
-    correlation_threshold: float = 0.01,
+    threshold: float = SAMPLER["threshold"],
+    correlation_threshold: float = SAMPLER["correlation_threshold"],
+    pointwise_loglik: bool = True,
 ):
     N, T = _validate_counts(contacts_per_cell, obs_time)
     n_t = pt.as_tensor_variable(N.astype(float))
@@ -320,6 +334,7 @@ def inference_hetero3(
             random_seed=random_seed,
             threshold=threshold,
             correlation_threshold=correlation_threshold,
+            pointwise_loglik=pointwise_loglik,
         )
         _summarize(idata)
 

@@ -1,0 +1,7 @@
+{
+  "draws": 100000,
+  "chains": 6,
+  "cores": 6,
+  "threshold": 0.65,
+  "correlation_threshold": 0.01
+}

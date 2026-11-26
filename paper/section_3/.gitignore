@@ -1,0 +1,22 @@
+# Track the metadata required by the standalone Section 3 pipelines.
+!/.gitignore
+!/README.md
+!/inference/LICENSE
+!/inference/README.md
+!/inference/requirements.txt
+!/inference/sampler_settings.json
+!/inference/section2_grid.json
+!/inference/SHA256SUMS
+!/simulation_sweep/migration_sweep/LICENSE
+!/simulation_sweep/migration_sweep/README.md
+!/simulation_sweep/migration_sweep/requirements.txt
+!/simulation_sweep/migration_sweep/sweep_config.json
+!/simulation_sweep/migration_sweep/SHA256SUMS
+
+# Generated files and local environments stay outside the shared code.
+/inference/work/
+*.zip
+*.tar.gz
+__pycache__/
+.ipynb_checkpoints/
+.venv/

@@ -9,7 +9,7 @@ import tempfile
 def pack():
     root = Path(__file__).resolve().parent / "migration_sweep"
     files = [root / name for name in ("LICENSE", "README.md", "requirements.txt", "run_sweep.py",
-             "run_sweep.sh", "section2_grid.json", "submit_full_sweep.py", "submit_full_sweep.sh", "test_run_sweep.py", "timeline.py")]
+             "run_sweep.sh", "sweep_config.json", "submit_full_sweep.py", "submit_full_sweep.sh", "test_run_sweep.py", "timeline.py")]
     files.extend(sorted((root / "src/mantishrimp").glob("*.py")))
     payload = {p.relative_to(root).as_posix(): p for p in files}
     sums = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in payload.items()}

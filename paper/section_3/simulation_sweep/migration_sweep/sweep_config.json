@@ -1,0 +1,47 @@
+{
+  "grid": {
+    "alpha": [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0],
+    "sigma_mu": [0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.5],
+    "sigma_r": [0, 1, 2, 5, 10, 15, 20, 30, 40, 50]
+  },
+  "cells_per_condition": 1000,
+  "base_seed": 42,
+  "simulation": {
+    "n_killers": 50,
+    "n_targets": 200,
+    "duration": 100.0,
+    "output": {"record_every": 1},
+    "killer_radius": 12.5,
+    "target_radius": 15.0,
+    "max_dt": 0.04,
+    "max_drift_displacement": 1.0,
+    "initial_separation_factor": 4,
+    "max_initialisation_attempts": 100000,
+    "domain": {
+      "x_min": -1200, "x_max": 1200, "y_min": -1200, "y_max": 1200,
+      "boundary": "confined"
+    },
+    "motility": {
+      "killer_speed": 175.0, "target_speed": 125.0,
+      "killer_polarity_decay": 2.5, "target_polarity_decay": 5.0,
+      "killer_polarity_noise": 2.0, "target_polarity_noise": 0.75,
+      "killer_translation_noise": 0.75, "target_translation_noise": 0.2
+    },
+    "mechanics": {
+      "repulsion_kk": 250.0, "repulsion_tt": 250.0, "repulsion_kt": 250.0,
+      "adhesion_kt": 25.0, "binding_rate": 5.0, "unbinding_rate": 0.5,
+      "capture_radius_factor": 1.5, "contact_tolerance_factor": 0.05
+    },
+    "cytotoxicity": {
+      "killing_rate_min": 0.0, "killing_rate_max": 5.0,
+      "death_threshold": 1.0, "recovery_rate": 0.0,
+      "kill_probability": 1.0, "kill_probability_sd": 0.0,
+      "kill_probability_decay_per_synapse": 0.0,
+      "initial_killer_state": 1.0, "killer_state_sd": 0.0,
+      "initial_target_state": 1.0, "target_state_sd": 0.0,
+      "initial_death_factor": 0.0, "initial_death_factor_sd": 0.0,
+      "exhaustion_rate_min": 0.01, "exhaustion_rate_max": 0.1,
+      "instant_kill": false
+    }
+  }
+}

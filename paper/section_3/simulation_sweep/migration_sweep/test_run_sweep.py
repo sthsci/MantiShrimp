@@ -17,6 +17,7 @@ import pandas as pd
 import pytest
 
 import run_sweep as sweep
+import submit_full_sweep as submitter
 from mantishrimp import Simulation
 
 
@@ -60,6 +61,71 @@ def test_grid_matches_section2_production_run():
     assert all(len(set(axis)) == 10 for axis in sweep.GRIDS.values())
 
 
+def test_pbs_worker_limit_uses_allocation_and_cpu_affinity(monkeypatch):
+    for key in ("LSB_DJOB_NUMPROC", "PBS_NCPUS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PBS_JOBID", "4579331.pbs-7")
+    monkeypatch.setenv("NCPUS", "1")
+    monkeypatch.setenv("SWEEP_ALLOCATED_CPUS", "8")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
+    sweep.validate_workers(8)
+    with pytest.raises(ValueError, match="SWEEP_ALLOCATED_CPUS"):
+        sweep.validate_workers(9)
+    monkeypatch.setenv("PBS_NCPUS", "2")
+    with pytest.raises(ValueError, match="PBS_NCPUS"):
+        sweep.validate_workers(8)
+    monkeypatch.delenv("PBS_NCPUS")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {7})
+    with pytest.raises(ValueError, match="affinity mask"):
+        sweep.validate_workers(8)
+
+
+def test_retry_only_confirmed_cpu_failures(tmp_path, monkeypatch):
+    batch = tmp_path / "section3_grid10"
+    batch.mkdir()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    wrapper = tmp_path / "bin/bsub"
+    wrapper.parent.mkdir()
+    wrapper.touch()
+    records, calls = {}, []
+    with (batch / "submitted.tsv").open("w") as table:
+        for i, (alpha, mu) in enumerate(product(sweep.GRIDS["alpha"], sweep.GRIDS["sigma_mu"]), 1):
+            if i > 6:
+                break
+            tag, job = f"{i:03d}", f"{4000+i}.pbs-7"
+            print(tag, alpha, mu, job, file=table)
+            records[job] = dict(Job_Name=f"s3g_{tag}", job_state="R" if i == 2 else "F", Exit_status=0 if i == 3 else 1)
+            (logs / f"s3g_{tag}_err.log").write_text("other error" if i == 4 else submitter.CPU_ERROR)
+    (batch / "005").mkdir()  # Existing results must be preserved.
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "qstat":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"Jobs": records}), "")
+        if str(wrapper) in cmd:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "9000.pbs-7\n")
+        assert "--dry-run" in cmd
+    monkeypatch.setattr(submitter.subprocess, "run", run)
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/qsub")
+    def retry(target):
+        submitter.submit(sweep.BUNDLE, batch, wrapper, target)
+    retry("001")
+    retry("001")
+    with pytest.raises(SystemExit, match="one complete replicate"):
+        retry("all")
+    saved = batch / "001/run_test/data/condition_x/runs/run_0001/summary.json"
+    saved.parent.mkdir(parents=True)
+    saved.touch()
+    retry("all")
+    retry("all")
+    assert [cmd[cmd.index("-n")+1] for cmd in calls] == ["s3r_001", "s3r_006"]
+    for cmd in calls:
+        assert cmd[cmd.index("-p")+1] == cmd[cmd.index("--workers")+1] == "8"
+        assert "SWEEP_ALLOCATED_CPUS=8" in cmd
+    assert len((batch / "retried.tsv").read_text().splitlines()) == 2
+
+
 def test_shell_submission_routes_each_job_to_ephemeral(tmp_path):
     bundle = tmp_path / "bundle"
     shutil.copytree(sweep.BUNDLE, bundle, ignore=shutil.ignore_patterns(".*", "__pycache__", "outputs", "runs"))
@@ -69,27 +135,38 @@ def test_shell_submission_routes_each_job_to_ephemeral(tmp_path):
     scratch = tmp_path / "ephemeral"
     scratch.mkdir()
     # Stand in for the login shell's python ~/bin/bsub; never contact a scheduler.
-    wrapper = tmp_path / "python"
-    wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$EPHEMERAL/calls"\n'
-                       'test -z "$REJECT" && echo "1234.pbs-7" || echo "qsub rejected the job"\n')
-    wrapper.chmod(0o755)
-    (tmp_path / "qsub").symlink_to(wrapper)
-    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", EPHEMERAL=str(scratch),
+    wrapper = tmp_path / "bin/bsub"
+    wrapper.parent.mkdir()
+    wrapper.write_text('import os, sys\nfrom pathlib import Path\n'
+                       'with (Path(os.environ["EPHEMERAL"]) / "calls").open("a") as f:\n'
+                       '    print(*sys.argv[1:], sep="\\n", file=f)\n'
+                       'print("qsub rejected the job" if os.environ["REJECT"] else "1234.pbs-7")\n')
+    (tmp_path / "qsub").symlink_to(sys.executable)
+    (tmp_path / "python").symlink_to(sys.executable)
+    env = dict(os.environ, HOME=str(tmp_path), PATH=f"{tmp_path}:{os.environ['PATH']}", EPHEMERAL=str(scratch),
                SWEEP_PYTHON=sys.executable, REJECT="")
+    config = sweep.read_json(bundle / "sweep_config.json")
+    config.update(grid={"alpha": [0.5, 3], "sigma_mu": [0.1], "sigma_r": [0, 3, 7]}, cells_per_condition=17)
+    config["simulation"]["output"]["record_every"] = 4
+    sweep.write_json(bundle / "sweep_config.json", config)
     cmd = ["bash", str(bundle / "submit_full_sweep.sh")]
     subprocess.run(cmd, env=env, check=True, capture_output=True)
     batch = scratch / "section3_grid10"
     submitted = [line.split() for line in (batch / "submitted.tsv").read_text().splitlines()]
-    assert [(float(a), float(m)) for _, a, m, _ in submitted] == list(product(sweep.GRIDS["alpha"], sweep.GRIDS["sigma_mu"]))
+    assert [(float(a), float(m)) for _, a, m, _ in submitted] == [(0.5, 0.1), (3, 0.1)]
+    assert sweep.read_json(batch / "sweep_config.json") == config
+    assert [l.split() for l in (batch / "slices.tsv").read_text().splitlines()] == [r[:3] for r in submitted]
     calls = (scratch / "calls").read_text().splitlines()
-    assert [v for v in calls if v.startswith("SWEEP_RUNS_DIR=")] == [f"SWEEP_RUNS_DIR={batch}/{i:03d}" for i in range(1, 101)]
+    assert [v for v in calls if v.startswith("SWEEP_RUNS_DIR=")] == [f"SWEEP_RUNS_DIR={batch}/{i:03d}" for i in (1, 2)]
+    assert "--cells" not in calls and "--record-every" not in calls
     assert subprocess.run(cmd, env=env, capture_output=True).returncode
     assert (scratch / "calls").read_text().splitlines() == calls
     scratch2 = tmp_path / "rejected"
-    scratch2.mkdir()
-    failure = subprocess.run(cmd, env={**env, "EPHEMERAL": str(scratch2), "REJECT": "1"}, capture_output=True, text=True)
-    assert failure.returncode and "No PBS job ID for slice 001" in failure.stderr
-    assert not (scratch2 / "section3_grid10/submitted.tsv").exists()
+    failure = subprocess.run([*cmd, "--batch", str(scratch2)], env={**env, "REJECT": "1"}, capture_output=True, text=True)
+    assert failure.returncode and "no PBS job ID for slice 001" in failure.stderr
+    assert not (scratch2 / "submitted.tsv").read_text()
+    extra = (scratch / "calls").read_text().splitlines()[len(calls):]
+    assert extra[extra.index("-n")+1] != calls[calls.index("-n")+1]
 
 
 def test_grid_pooling_provenance_and_repeatability(tmp_path, tracked_simulator):
@@ -298,8 +375,13 @@ def test_transported_launcher_parallel_serial_and_archived_restart(tmp_path):
     assert "8 simulations" in launch("--dry-run", "--pilot").stdout
     assert launch("--workers", "0", check=False).returncode
     assert not (tmp_path / "jobs").exists()
-    settings = ["--alpha", "1.25", "2.5", "--sigma-mu", "0.8", "--sigma-r", "5", "--cells", "3", "--killers-per-run",
-                "2", "--targets-per-run", "3", "--duration", "0.16"]
+    config_file = bundle / "sweep_config.json"
+    config = sweep.read_json(config_file)
+    config.update(grid={"alpha": [1.25, 2.5], "sigma_mu": [0.8], "sigma_r": [5]}, cells_per_condition=3, base_seed=17)
+    config["simulation"].update(n_killers=2, n_targets=3, duration=0.12, output={"record_every": 3})
+    config["simulation"]["motility"]["killer_speed"] = 91
+    sweep.write_json(config_file, config)
+    settings = ["--duration", "0.16"]  # An explicit flag still wins over the JSON.
     launch(*settings, "--workers", "2")
     parallel, = (tmp_path / "jobs").iterdir()
     assert "Finished:" in (parallel / "run.log").read_text()
@@ -309,6 +391,12 @@ def test_transported_launcher_parallel_serial_and_archived_restart(tmp_path):
     subprocess.run([str(python), str(bundle / "run_sweep.py"), "--output-dir", str(serial), *settings],
                    cwd=tmp_path, env=env, check=True, capture_output=True, timeout=60)
     data = parallel / "data"
+    manifest = sweep.read_json(data / "manifest.json")
+    assert manifest["completed_runs"] == 4 and manifest["cells_per_condition"] == 3 and manifest["base_seed"] == 17
+    assert manifest["base_config"]["duration"] == 0.16
+    assert manifest["base_config"]["motility"]["killer_speed"] == 91
+    assert manifest["base_config"]["output"]["record_every"] == 3
+    assert manifest["source_sha256"][config_file.name] == sweep.sha256(parallel / "source" / config_file.name) == sweep.sha256(config_file)
     inventory = dict(line.split("  ", 1)[::-1] for line in (data / "SHA256SUMS").read_text().splitlines())
     expected = {p.relative_to(data).as_posix() for p in data.rglob("*") if p.is_file()}
     assert inventory.keys() == expected - {".sweep.lock", "SHA256SUMS"}
@@ -321,6 +409,7 @@ def test_transported_launcher_parallel_serial_and_archived_restart(tmp_path):
             assert file.read_bytes() == other.read_bytes()
     # A later upload cannot change the archived code used by a resumed job.
     (bundle / "timeline.py").write_text("raise AssertionError('wrong source')\n")
+    config_file.write_text("{}\n")
     finished = sweep.read_json(data / "manifest.json")["finished_at_utc"]
     assert "4 verified, 0 simulations to run" in launch("--resume", str(parallel)).stdout
     assert sweep.read_json(data / "manifest.json")["finished_at_utc"] == finished

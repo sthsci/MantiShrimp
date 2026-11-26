@@ -43,50 +43,37 @@ from timeline import history_sink  # noqa: E402
 if Path(mantishrimp.__file__).resolve() != SOURCE_DIR / "mantishrimp/__init__.py":
     raise RuntimeError("Run the sweep in a fresh Python process to use its bundled simulator.")
 
-GRID_FILE = BUNDLE / "section2_grid.json"
-GRIDS = json.loads(GRID_FILE.read_text(encoding="utf-8"))
-DEFAULT_CELLS = 1000
-DEFAULT_DURATION = 100.0
+CONFIG_FILE = BUNDLE / "sweep_config.json"
 
 
-def notebook_config(*, n_killers=50, n_targets=200, duration=DEFAULT_DURATION, record_every=1):
-    """Section 3 notebook model with the sweep's 100-time-unit exposure."""
-    return SimulationConfig(
-        n_killers=n_killers,
-        n_targets=n_targets,
-        killer_radius=12.5,
-        target_radius=15.0,
-        duration=duration,
-        max_dt=1 / 25,
-        max_drift_displacement=1.0,
-        initial_separation_factor=4,
-        domain=DomainConfig(
-            x_min=-1200, x_max=1200, y_min=-1200, y_max=1200,
-            boundary="confined",
-        ),
-        motility=MotilityConfig(
-            killer_polarity_decay=2.5, target_polarity_decay=5.0,
-            killer_polarity_noise=2.0, target_polarity_noise=0.75,
-            killer_speed=175.0, target_speed=125.0,
-            killer_translation_noise=0.75, target_translation_noise=0.2,
-        ),
-        mechanics=MechanicsConfig(binding_rate=5.0, unbinding_rate=0.5),
-        cytotoxicity=CytotoxicityConfig(
-            instant_kill=False,
-            initial_killer_state=1.0,
-            killer_state_sd=0.0,
-            kill_probability=1.0,
-            killing_rate_min=0.0,
-            killing_rate_max=5.0,
-            exhaustion_rate_min=0.01,
-            exhaustion_rate_max=0.1,
-            initial_target_state=1.0,
-            initial_death_factor=0.0,
-            death_threshold=1.0,
-            recovery_rate=0.0,
-        ),
-        output=OutputConfig(record_every=record_every),
-    )
+def simulation_from_dict(parameters):
+    base = parameters.copy()
+    for key, cls in (("domain", DomainConfig), ("motility", MotilityConfig), ("mechanics", MechanicsConfig),
+                     ("cytotoxicity", CytotoxicityConfig), ("output", OutputConfig)):
+        base[key] = cls(**base[key])
+    return SimulationConfig(**base)
+
+
+try:
+    settings = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    if set(settings) != {"grid", "cells_per_condition", "base_seed", "simulation"}:
+        raise ValueError("expected grid, cells_per_condition, base_seed and simulation")
+    GRIDS = settings["grid"]
+    if set(GRIDS) != {"alpha", "sigma_mu", "sigma_r"}:
+        raise ValueError("grid needs alpha, sigma_mu and sigma_r")
+    DEFAULT_CELLS, DEFAULT_SEED = settings["cells_per_condition"], settings["base_seed"]
+    if "seed" in settings["simulation"]:
+        raise ValueError("use base_seed; each simulation gets its own derived seed")
+    BASE_CONFIG = simulation_from_dict(settings["simulation"])
+except (OSError, KeyError, TypeError, ValueError) as exc:
+    raise SystemExit(f"{CONFIG_FILE}: {exc}") from exc
+
+
+def notebook_config(*, record_every=None, **overrides):
+    """Configured Section 3 model, with optional per-run overrides."""
+    if record_every is not None:
+        overrides["output"] = replace(BASE_CONFIG.output, record_every=record_every)
+    return replace(BASE_CONFIG, **overrides)
 
 
 def json_text(value):
@@ -110,6 +97,7 @@ def validate_settings(config, cells, seed, alphas, sigma_mus, sigma_rs):
     for name, value, minimum in (
         ("cells", cells, 1), ("seed", seed, 0),
         ("n_killers", config.n_killers, 1), ("n_targets", config.n_targets, 1),
+        ("max_initialisation_attempts", config.max_initialisation_attempts, 1),
         ("record_every", config.output.record_every, 1),
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
@@ -117,12 +105,18 @@ def validate_settings(config, cells, seed, alphas, sigma_mus, sigma_rs):
     for name, values in (
         ("alpha", alphas), ("sigma_mu", sigma_mus), ("sigma_r", sigma_rs),
     ):
-        if not values or any(not math.isfinite(v) or v < 0 for v in values):
+        if not isinstance(values, (list, tuple)) or not values or any(
+                type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
             raise ValueError(f"{name} must contain finite non-negative values")
         if len(set(values)) != len(values):
             raise ValueError(f"{name} contains duplicate values")
-    if not math.isfinite(config.duration):
-        raise ValueError("duration must be finite")
+    if type(config.cytotoxicity.instant_kill) is not bool:
+        raise ValueError("instant_kill must be true or false")
+    for group, value in config.to_dict().items():
+        for key, number in (value.items() if isinstance(value, dict) else [(group, value)]):
+            if key not in {"boundary", "instant_kill", "seed"} and (
+                    type(number) not in (int, float) or not math.isfinite(number)):
+                raise ValueError(f"{key} must be a finite number")
     config.validate()
 
 
@@ -237,7 +231,7 @@ def write_dataset_checksums(output, conditions, runs, manifest):
 
 def run_sweep(
     output_dir, *, alphas=GRIDS["alpha"], sigma_mus=GRIDS["sigma_mu"],
-    sigma_rs=GRIDS["sigma_r"], cells=DEFAULT_CELLS, seed=42, config=None, workers=1,
+    sigma_rs=GRIDS["sigma_r"], cells=DEFAULT_CELLS, seed=DEFAULT_SEED, config=None, workers=1,
     resume=False, mode="sweep",
 ):
     """Pool exactly cells observations; publish and recover entire simulations independently."""
@@ -250,7 +244,7 @@ def run_sweep(
     seeds = [replicate_seed(seed, point, run_id) for point in grid for run_id in range(1, runs + 1)]
     if len(set(seeds)) != len(seeds):
         raise ValueError("This grid generated duplicate replicate seeds; choose another --seed")
-    sources = [Path(__file__), BUNDLE / "timeline.py", GRID_FILE, *sorted((SOURCE_DIR / "mantishrimp").glob("*.py"))]
+    sources = [Path(__file__), BUNDLE / "timeline.py", CONFIG_FILE, *sorted((SOURCE_DIR / "mantishrimp").glob("*.py"))]
     plan = {
         "schema_version": 3, "mode": mode, "cells_per_condition": cells, "runs_per_condition": runs,
         "base_seed": seed, "alpha": alphas, "sigma_mu": sigma_mus, "sigma_r": sigma_rs,
@@ -350,13 +344,16 @@ def run_sweep(
 def validate_workers(workers):
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
-    keys = ["LSB_DJOB_NUMPROC", "PBS_NCPUS"]
-    if os.getenv("PBS_JOBID"):
-        keys.append("NCPUS")
-    for key in keys:
+    # Imperial can set NCPUS=1 inside a select=1:ncpus=8 job. Use the
+    # submitter's actual -p budget and explicit scheduler totals instead.
+    for key in ("SWEEP_ALLOCATED_CPUS", "LSB_DJOB_NUMPROC", "PBS_NCPUS"):
         slots = os.getenv(key, "")
         if slots.isdecimal() and 0 < int(slots) < workers:
             raise ValueError(f"--workers {workers} exceeds the {slots} CPUs reported by {key}")
+    if os.getenv("PBS_JOBID") and hasattr(os, "sched_getaffinity"):
+        available = len(os.sched_getaffinity(0))
+        if workers > available:
+            raise ValueError(f"--workers {workers} exceeds the {available} CPUs in this process's affinity mask")
 
 
 def main():
@@ -368,7 +365,7 @@ def main():
     parser.add_argument("--killers-per-run", type=int)
     parser.add_argument("--targets-per-run", type=int)
     parser.add_argument("--duration", type=float)
-    parser.add_argument("--record-every", type=int, help="Cell snapshot stride in steps (default: 1).")
+    parser.add_argument("--record-every", type=int, help="Cell snapshot stride in steps.")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--workers", type=int, default=1, help="Concurrent simulations on one node.")
     mode_group = parser.add_mutually_exclusive_group()
@@ -390,11 +387,7 @@ def main():
             m = read_json(args.resume / "manifest.json")
             if m.get("schema_version") != 3:
                 parser.error("use the run's archived source to resume an older dataset")
-            base = m["base_config"].copy()
-            for key, cls in (("domain", DomainConfig), ("motility", MotilityConfig), ("mechanics", MechanicsConfig),
-                             ("cytotoxicity", CytotoxicityConfig), ("output", OutputConfig)):
-                base[key] = cls(**base[key])
-            config = SimulationConfig(**base)
+            config = simulation_from_dict(m["base_config"])
             alphas, mus, rs = m["alpha"], m["sigma_mu"], m["sigma_r"]
             cells, seed, mode = m["cells_per_condition"], m["base_seed"], m["mode"]
         else:
@@ -406,9 +399,10 @@ def main():
             alphas = get("alpha", GRIDS["alpha"])
             mus = get("sigma_mu", GRIDS["sigma_mu"])
             rs = get("sigma_r", GRIDS["sigma_r"])
-            cells, seed, mode = get("cells", DEFAULT_CELLS), get("seed", 42), "sweep"
-            config = notebook_config(n_killers=get("killers_per_run", 50), n_targets=get("targets_per_run", 200),
-                                     duration=get("duration", DEFAULT_DURATION), record_every=get("record_every", 1))
+            cells, seed, mode = get("cells", DEFAULT_CELLS), get("seed", DEFAULT_SEED), "sweep"
+            config = notebook_config(n_killers=get("killers_per_run", BASE_CONFIG.n_killers),
+                                     n_targets=get("targets_per_run", BASE_CONFIG.n_targets),
+                                     duration=get("duration", BASE_CONFIG.duration), record_every=args.record_every)
             if args.smoke_test:
                 config = notebook_config(n_killers=2, n_targets=3, duration=0.08)
                 alphas, mus, rs, cells, mode = [1.0], [0.8], [1.0], 3, "smoke"
@@ -430,7 +424,7 @@ def main():
             BUNDLE / "outputs" / f"sweep_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}")
         run_sweep(output, alphas=alphas, sigma_mus=mus, sigma_rs=rs, cells=cells, seed=seed,
                   config=config, workers=args.workers, resume=args.resume is not None, mode=mode)
-    except (ValueError, OSError, KeyError) as exc:
+    except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.exit(1, f"Sweep error: {exc}\n")
 
 
